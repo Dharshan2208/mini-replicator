@@ -1,0 +1,37 @@
+services:
+  source:
+    image: postgres:16
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_DB=postgres
+      - POSTGRES_PASSWORD=password
+    volumes:
+      - source-db-volume:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    command: ["postgres","-c","wal_level=logical"]
+    networks:
+      - postgres-db-network
+
+  dest:
+    image: postgres:16
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=postgres
+    volumes:
+      - dest-db-volume:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    networks:
+      - postgres-db-network
+
+volumes:
+  source-db-volume:
+  dest-db-volume:
+
+# this creates an isolated virtual network so containers can communicate directly with each other
+networks:
+  postgres-db-network:
+    driver: bridge
+      
