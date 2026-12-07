@@ -1,12 +1,16 @@
 package main
 
-import "os"
+import (
+	"os"
+	"time"
+)
 
 type Config struct {
-	SourceDSN string
-	DestDSN   string
-	Schema    string
-	Table     string
+	SourceDSN    string
+	DestDSN      string
+	Schema       string
+	Table        string
+	LoadInterval time.Duration
 }
 
 func envOrDefault(key, fallback string) string {
@@ -22,7 +26,8 @@ func loadConfig() Config {
 			"postgres://user:password@localhost:5433/postgres?sslmode=disable"),
 		DestDSN: envOrDefault("DEST_DSN",
 			"postgres://user:password@localhost:5434/postgres?sslmode=disable"),
-		Schema: envOrDefault("TARGET_SCHEMA", "public"),
-		Table:  envOrDefault("TARGET_TABLE", "users"),
+		Schema:       envOrDefault("TARGET_SCHEMA", "public"),
+		Table:        envOrDefault("TARGET_TABLE", "users"),
+		LoadInterval: 20 * time.Millisecond,
 	}
 }
