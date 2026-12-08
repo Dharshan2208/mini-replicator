@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 )
 
 func run() error {
@@ -20,14 +22,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer source.Close(ctx)
+	defer source.Close(context.Background())
 
 	// 2. Connect to destination.
 	dest, err := connectDB(ctx, cfg.DestDSN)
 	if err != nil {
 		return err
 	}
-	defer dest.Close(ctx)
+	defer dest.Close(context.Background())
 
 	fmt.Println("Connected to source and destination.")
 
@@ -51,6 +53,37 @@ func run() error {
 	// 6. Apply schema to destination.
 	if err := applySchemaToDest(ctx, dest, ddl); err != nil {
 		return err
+	}
+
+	// 7. Generating load
+	loadCtx, cancelLoad := context.WithCancel(ctx)
+	defer cancelLoad()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+
+	wg.Add(1)
+	go runLoadGenerator(loadCtx, LoadConfig{
+		DSN:      cfg.SourceDSN,
+		Interval: cfg.LoadInterval,
+	}, &wg, errCh)
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	var loadErr error
+	select {
+	case loadErr = <-errCh:
+	case <-ctx.Done():
+		fmt.Println("\nShutdown signal received, stopping load generator...")
+	case <-timer.C:
+		fmt.Println("\nLoad window finished, stopping load generator...")
+	}
+
+	cancelLoad()
+	wg.Wait()
+	if loadErr != nil {
+		return loadErr
 	}
 
 	fmt.Println("\nSource schema:")

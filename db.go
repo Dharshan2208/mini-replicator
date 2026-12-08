@@ -15,7 +15,7 @@ func connectDB(ctx context.Context, dsn string) (*pgx.Conn, error) {
 	}
 
 	if err := conn.Ping(ctx); err != nil {
-		conn.Close(ctx)
+		_ = conn.Close(context.Background())
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
