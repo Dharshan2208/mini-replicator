@@ -68,20 +68,49 @@ func run() error {
 		Interval: cfg.LoadInterval,
 	}, &wg, errCh)
 
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
+	// helper to stop load cleanly on early error/exit
+	stopLoad := func() {
+		cancelLoad()
+		wg.Wait()
+	}
+
+	// letting the laod run so source has active writes before/during snapshot
+	warmup := time.NewTimer(1 * time.Second)
+	select {
+	case loadErr := <-errCh:
+		warmup.Stop()
+		stopLoad()
+		return loadErr
+	case <-ctx.Done():
+		warmup.Stop()
+		stopLoad()
+		return ctx.Err()
+	case <-warmup.C:
+	}
+
+	// 8.taking consistent snapshot whole load is still running
+	snap, err := takeConsistentSnapshot(ctx, cfg, source, dest, cfg.PublicationName, cfg.SlotName)
+	if err != nil {
+		stopLoad()
+		return err
+	}
+	fmt.Printf("\nSnapshot completed: slot=%s consistent_point=%s snapshot=%s rows_copied=%d\n",
+		snap.SlotName, snap.ConsistentPoint, snap.SnapshotName, snap.RowsCopied)
+
+	// 9. Keep load running a bit longer after snapshot (creates post-snapshot WAL changes for stage 4).
+	postTimer := time.NewTimer(2 * time.Second)
+	defer postTimer.Stop()
 
 	var loadErr error
 	select {
 	case loadErr = <-errCh:
 	case <-ctx.Done():
 		fmt.Println("\nShutdown signal received, stopping load generator...")
-	case <-timer.C:
+	case <-postTimer.C:
 		fmt.Println("\nLoad window finished, stopping load generator...")
 	}
 
-	cancelLoad()
-	wg.Wait()
+	stopLoad()
 	if loadErr != nil {
 		return loadErr
 	}

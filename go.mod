@@ -2,11 +2,13 @@ module github.com/Dharshan2208/mini-replicator
 
 go 1.26.9
 
-require github.com/jackc/pgx/v5 v5.13.0
+require (
+	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05
+	github.com/jackc/pgx/v5 v5.13.0
+)
 
 require (
 	github.com/jackc/pgio v1.0.0 // indirect
-	github.com/jackc/pglogrepl v0.0.0-20261204222550-53adf47f3b05 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	golang.org/x/text v0.41.0 // indirect
