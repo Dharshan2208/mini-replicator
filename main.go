@@ -8,6 +8,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/jackc/pglogrepl"
 )
 
 func run() error {
@@ -97,32 +99,71 @@ func run() error {
 	fmt.Printf("\nSnapshot completed: slot=%s consistent_point=%s snapshot=%s rows_copied=%d\n",
 		snap.SlotName, snap.ConsistentPoint, snap.SnapshotName, snap.RowsCopied)
 
-	// 9. Keep load running a bit longer after snapshot (creates post-snapshot WAL changes for stage 4).
-	postTimer := time.NewTimer(2 * time.Second)
+	startLSN, err := pglogrepl.ParseLSN(snap.ConsistentPoint)
+	if err != nil {
+		stopLoad()
+		return fmt.Errorf("parse consistent_point %q: %w",
+			snap.ConsistentPoint, err)
+	}
+
+	// 9. Start CDC streaming from consistent_point while load keeps running.
+	cdcCtx, cancelCDC := context.WithCancel(ctx)
+	defer cancelCDC()
+
+	var cdcWG sync.WaitGroup
+	cdcErrCh := make(chan error, 1)
+
+	cdcWG.Add(1)
+	go runCDC(cdcCtx, CDCConfig{
+		SourceDSN:       cfg.SourceDSN,
+		DestDSN:         cfg.DestDSN,
+		SlotName:        cfg.SlotName,
+		PublicationName: cfg.PublicationName,
+		StartLSN:        startLSN,
+	}, &cdcWG, cdcErrCh)
+
+	stopCDC := func() {
+		cancelCDC()
+		cdcWG.Wait()
+	}
+
+	// 10. Let load + CDC run concurrently for 5s.
+	postTimer := time.NewTimer(5 * time.Second)
 	defer postTimer.Stop()
 
-	var loadErr error
+	var loadErr, cdcErr error
 	select {
 	case loadErr = <-errCh:
+	case cdcErr = <-cdcErrCh:
 	case <-ctx.Done():
-		fmt.Println("\nShutdown signal received, stopping load generator...")
+		fmt.Println("\nShutdown signal received...")
 	case <-postTimer.C:
 		fmt.Println("\nLoad window finished, stopping load generator...")
 	}
 
 	stopLoad()
+
+	// 11. Give CDC 1s to drain final committed WAL records after load stopped.
+	if loadErr == nil && cdcErr == nil && ctx.Err() == nil {
+		drainTimer := time.NewTimer(1 * time.Second)
+		select {
+		case cdcErr = <-cdcErrCh:
+		case <-ctx.Done():
+		case <-drainTimer.C:
+		}
+		drainTimer.Stop()
+	}
+
+	stopCDC()
+
 	if loadErr != nil {
 		return loadErr
 	}
+	if cdcErr != nil {
+		return cdcErr
+	}
 
-	fmt.Println("\nSource schema:")
-	fmt.Printf("%+v\n", schema)
-
-	fmt.Println("\nGenerated destination DDL:")
-	fmt.Println(ddl)
-
-	fmt.Println("\nSchema replication completed.")
-
+	fmt.Println("\nReplication window completed.")
 	return nil
 }
 
