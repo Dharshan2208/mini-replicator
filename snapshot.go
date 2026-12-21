@@ -31,7 +31,6 @@ type SnapshotResult struct {
 // It's the wrong mode here.
 
 func buildReplicationDSN(dsn string) (string, error) {
-	// TODO: parse dsn with url.Parse, set query param "replication" = "database", return u.String()
 	u, err := url.Parse(dsn)
 	if err != nil {
 		return "", fmt.Errorf("parse dsn : %w", err)
@@ -63,10 +62,6 @@ func connectReplication(ctx context.Context, dsn string) (*pgconn.PgConn, error)
 // without one the slot decodes nothing usefule and ddl cant take $1 parameters
 // so identifiers must be build into the string
 func ensurePublication(ctx context.Context, source *pgx.Conn, pubName, schema, table string) error {
-	// TODO: Postgres has no `CREATE PUBLICATION IF NOT EXISTS`!
-	//       Query `SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname =$1)`
-	//       If false, run `CREATE PUBLICATION <pubName> FOR TABLE <schema>.<table>`
-
 	var exists bool
 	err := source.QueryRow(ctx,
 		`SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = $1)`,
@@ -93,13 +88,6 @@ func ensurePublication(ctx context.Context, source *pgx.Conn, pubName, schema, t
 // there on until the slot is consumed
 // with the export snapshot it gives snapshot name that sees the db exactly the same as LSN
 func createLogicalSlot(ctx context.Context, replConn *pgconn.PgConn, slotName string) (consistentPoint, snapshotName string, err error) {
-	// TODO: call pglogrepl.CreateReplicationSlot(ctx, replConn, slotName,
-	// "pgoutput", pglogrepl.CreateReplicationSlotOptions{...})
-	//  Use pglogrepl.LogicalReplication mode and SnapshotAction exporting the snapshot
-	//  (check `go doc github.com/jackc/pglogrepl.CreateReplicationSlotOptions` after `go get`!).
-	//   Note: for Stage 3 re-runs before Stage 5 resume logic exists, decide how to handle an
-	//   already-existing slot (e.g., drop and recreate on source or return a clear error).
-
 	res, err := pglogrepl.CreateReplicationSlot(ctx, replConn, slotName, "pgoutput",
 		pglogrepl.CreateReplicationSlotOptions{
 			Temporary:      false,
@@ -121,22 +109,14 @@ func createLogicalSlot(ctx context.Context, replConn *pgconn.PgConn, slotName st
 var snapshotRe = regexp.MustCompile(`^[0-9A-Fa-f-]+$`)
 
 // SET TRANSACTION SNAPSHOT makes this transaction see the data as of the slot's consistent point.
-func copyTableSnapshot(ctx context.Context, source *pgx.Conn, dest *pgx.Conn, snapshotName string, schema string, table string) (int64, error) {
-	// TODO: begin a REPEATABLE READ, ReadOnly transaction on source:
-	//       sourceTx, err := source.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	//       defer sourceTx.Rollback(context.Background())
-	// TODO: run `SET TRANSACTION SNAPSHOT '<snapshotName>'` on sourceTx
-	//       Watch out: Postgres does NOT allow $1 parameters in SET TRANSACTION SNAPSHOT!
-	//       Validate/quote snapshotName safely (e.g., reject anything outside [0-9A-Fa-f-]).
-	// TODO: copy rows into a bytes.Buffer via sourceTx.Conn().PgConn().CopyTo(ctx, &buf, "COPY ... TO STDOUT")
-	// TODO: begin a tx on dest (defer destTx.Rollback(context.Background())),
-	//       TRUNCATE <schema>.<table> (so re-runs stay clean),
-	//       load buf via destTx.Conn().PgConn().CopyFrom(ctx, &buf, "COPY ...FROM STDIN"),
-	//       and destTx.Commit(ctx)
-	// TODO: commit sourceTx and return rowsCopied (from CopyFrom CommandTag.RowsAffected())
-
+func copyTableSnapshot(ctx context.Context, source *pgx.Conn, dest *pgx.Conn, snapshotName, schema, table, slotName, consistentPoint string) (int64, error) {
 	if !snapshotRe.MatchString(snapshotName) {
 		return 0, fmt.Errorf("invalid snapshot name %q", snapshotName)
+	}
+
+	startLSN, err := pglogrepl.ParseLSN(consistentPoint)
+	if err != nil {
+		return 0, fmt.Errorf("parse consistent_point %q : %w", consistentPoint, err)
 	}
 
 	qualified := pgx.Identifier{schema, table}.Sanitize()
@@ -179,6 +159,9 @@ func copyTableSnapshot(ctx context.Context, source *pgx.Conn, dest *pgx.Conn, sn
 	if err != nil {
 		return 0, fmt.Errorf("copy in: %w", err)
 	}
+	if err := saveMigrationStateTx(ctx, destTx, slotName, startLSN, phaseStreaming); err != nil {
+		return 0, err
+	}
 	if err := destTx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit dest: %w", err)
 	}
@@ -189,14 +172,13 @@ func copyTableSnapshot(ctx context.Context, source *pgx.Conn, dest *pgx.Conn, sn
 	return tag.RowsAffected(), nil
 }
 
-func takeConsistentSnapshot(ctx context.Context, cfg Config, source *pgx.Conn, dest *pgx.Conn, pubName string, slotName string) (SnapshotResult, error) {
-	// TODO: orchestrate the exact seam order:
-	//       1. ensurePublication
-	//       2. connectReplication (defer Close(context.Background()))
-	//       3. createLogicalSlot -> gets consistentPoint + snapshotName
-	//       4. copyTableSnapshot while replConn is STILL OPEN and idle!
-	//       5. return SnapshotResult
-
+// orchestrate the exact seam order:
+//  1. ensurePublication
+//  2. connectReplication (defer Close(context.Background()))
+//  3. createLogicalSlot -> gets consistentPoint + snapshotName
+//  4. copyTableSnapshot while replConn is STILL OPEN and idle!
+//  5. return SnapshotResult
+func takeConsistentSnapshot(ctx context.Context, cfg Config, source *pgx.Conn, dest *pgx.Conn, pubName, slotName string) (SnapshotResult, error) {
 	if err := ensurePublication(ctx, source, pubName, cfg.Schema, cfg.Table); err != nil {
 		return SnapshotResult{}, err
 	}
@@ -213,7 +195,7 @@ func takeConsistentSnapshot(ctx context.Context, cfg Config, source *pgx.Conn, d
 	}
 
 	// replConn is still open and idle, so the exported snapshot is still valid
-	rows, err := copyTableSnapshot(ctx, source, dest, snapshotName, cfg.Schema, cfg.Table)
+	rows, err := copyTableSnapshot(ctx, source, dest, snapshotName, cfg.Schema, cfg.Table, slotName, consistentPoint)
 	if err != nil {
 		dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -75,6 +75,7 @@ type cdcState struct {
 	activeTx   pgx.Tx
 	appliedLSN pglogrepl.LSN // updated ONLY after activeTx.Commit succeeds!
 	stats      CDCStats
+	slotName   string
 }
 
 func startLogicalStream(ctx context.Context, replConn *pgconn.PgConn, cfg CDCConfig) error {
@@ -268,6 +269,9 @@ func handleLogicalMessage(ctx context.Context, st *cdcState, msg pglogrepl.Messa
 		if st.activeTx == nil {
 			return fmt.Errorf("commit without active transaction")
 		}
+		if err := saveMigrationStateTx(ctx, st.activeTx, st.slotName, m.TransactionEndLSN, phaseStreaming); err != nil {
+			return err
+		}
 		if err := st.activeTx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit dest tx: %w", err)
 		}
@@ -332,6 +336,7 @@ func runCDC(ctx context.Context, cfg CDCConfig, wg *sync.WaitGroup, errCh chan<-
 		dest:       dest,
 		relations:  make(map[uint32]*pglogrepl.RelationMessage),
 		appliedLSN: cfg.StartLSN,
+		slotName:   cfg.SlotName,
 	}
 	defer func() {
 		if st.activeTx != nil {

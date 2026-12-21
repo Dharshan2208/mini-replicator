@@ -57,7 +57,17 @@ func run() error {
 		return err
 	}
 
-	// 7. Generating load
+	// 7. Ensure destination tables exists and check for saved state
+	if err := ensureMigrationStateTable(ctx, dest); err != nil {
+		return err
+	}
+	migState, found, err := loadMigrationState(ctx, dest, cfg.SlotName)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("PID = %d\n", os.Getpid())
+
+	// 8. Generating load
 	loadCtx, cancelLoad := context.WithCancel(ctx)
 	defer cancelLoad()
 
@@ -76,34 +86,42 @@ func run() error {
 		wg.Wait()
 	}
 
-	// letting the laod run so source has active writes before/during snapshot
-	warmup := time.NewTimer(1 * time.Second)
-	select {
-	case loadErr := <-errCh:
-		warmup.Stop()
-		stopLoad()
-		return loadErr
-	case <-ctx.Done():
-		warmup.Stop()
-		stopLoad()
-		return ctx.Err()
-	case <-warmup.C:
-	}
+	var startLSN pglogrepl.LSN
 
-	// 8.taking consistent snapshot whole load is still running
-	snap, err := takeConsistentSnapshot(ctx, cfg, source, dest, cfg.PublicationName, cfg.SlotName)
-	if err != nil {
-		stopLoad()
-		return err
-	}
-	fmt.Printf("\nSnapshot completed: slot=%s consistent_point=%s snapshot=%s rows_copied=%d\n",
-		snap.SlotName, snap.ConsistentPoint, snap.SnapshotName, snap.RowsCopied)
+	if found && migState.Phase == phaseStreaming {
+		startLSN = migState.AppliedLSN
+		fmt.Printf("Resuming from _migration_state: slot=%s applied_lsn=%s\n",
+			migState.SlotName, migState.AppliedLSN)
+	} else {
+		// letting the laod run so source has active writes before/during snapshot
+		warmup := time.NewTimer(1 * time.Second)
+		select {
+		case loadErr := <-errCh:
+			warmup.Stop()
+			stopLoad()
+			return loadErr
+		case <-ctx.Done():
+			warmup.Stop()
+			stopLoad()
+			return ctx.Err()
+		case <-warmup.C:
+		}
 
-	startLSN, err := pglogrepl.ParseLSN(snap.ConsistentPoint)
-	if err != nil {
-		stopLoad()
-		return fmt.Errorf("parse consistent_point %q: %w",
-			snap.ConsistentPoint, err)
+		// 8.taking consistent snapshot whole load is still running
+		snap, err := takeConsistentSnapshot(ctx, cfg, source, dest, cfg.PublicationName, cfg.SlotName)
+		if err != nil {
+			stopLoad()
+			return err
+		}
+		fmt.Printf("\nSnapshot completed: slot=%s consistent_point=%s snapshot=%s rows_copied=%d\n",
+			snap.SlotName, snap.ConsistentPoint, snap.SnapshotName, snap.RowsCopied)
+
+		startLSN, err = pglogrepl.ParseLSN(snap.ConsistentPoint)
+		if err != nil {
+			stopLoad()
+			return fmt.Errorf("parse consistent_point %q: %w",
+				snap.ConsistentPoint, err)
+		}
 	}
 
 	// 9. Start CDC streaming from consistent_point while load keeps running.
@@ -128,7 +146,7 @@ func run() error {
 	}
 
 	// 10. Let load + CDC run concurrently for 5s.
-	postTimer := time.NewTimer(5 * time.Second)
+	postTimer := time.NewTimer(15 * time.Second)
 	defer postTimer.Stop()
 
 	var loadErr, cdcErr error
